@@ -1,14 +1,17 @@
 import os
 import math
+import json
+import uuid
 import asyncio
+import logging
+import shutil
 import subprocess
 import aiohttp
-import logging
-import uuid
-import shutil
+import time
 
 from pyrogram import Client, filters
-from plugins.live_rec2 import upload_and_start_new_file
+from plugins.converter import progress_callback
+from Func.simples import generate_thumbnail
 
 
 # ==========================================
@@ -17,155 +20,134 @@ from plugins.live_rec2 import upload_and_start_new_file
 
 DOWNLOAD_DIR = "./downloads/splitup"
 
-MAX_PART_SIZE = 1_800_000_000  # 1.8 GB
+MAX_PART_SIZE = 1_800_000_000
 
-DOWNLOAD_CHUNK = 1024 * 1024
+CHUNK_SIZE = 1024 * 1024
 
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
-logging.basicConfig(level=logging.INFO)
 LOGGER = logging.getLogger(__name__)
 
 
 # ==========================================
-# FFPROBE HELPERS
+# FFPROBE
 # ==========================================
 
-def run_command(command, timeout=None):
+def probe(path):
 
-    return subprocess.run(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=timeout
-    )
-
-
-def get_duration(path):
-    """
-    Detect duration using:
-    1. Container duration
-    2. Video stream duration
-    3. Audio stream duration
-    4. Packet timestamps as fallback
-    """
-
-    try:
-
-        result = run_command([
+    result = subprocess.run(
+        [
             "ffprobe",
             "-v", "error",
             "-show_entries",
             "format=duration:stream=duration,duration_ts,time_base",
             "-of", "json",
             path
-        ], timeout=120)
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180
+    )
 
-        if result.returncode == 0:
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr[-1000:])
 
-            import json
+    return json.loads(result.stdout)
 
-            data = json.loads(result.stdout)
 
-            durations = []
+def get_duration(path):
 
-            format_duration = data.get(
-                "format", {}
-            ).get("duration")
+    try:
 
-            if format_duration:
-                try:
-                    value = float(format_duration)
+        data = probe(path)
+
+        durations = []
+
+        fmt = data.get("format", {}).get("duration")
+
+        if fmt:
+            try:
+                value = float(fmt)
+                if math.isfinite(value) and value > 0:
+                    durations.append(value)
+            except Exception:
+                pass
+
+        for stream in data.get("streams", []):
+
+            try:
+
+                duration = stream.get("duration")
+
+                if duration:
+                    value = float(duration)
 
                     if math.isfinite(value) and value > 0:
                         durations.append(value)
 
-                except Exception:
-                    pass
+                elif stream.get("duration_ts") and stream.get("time_base"):
 
-            for stream in data.get("streams", []):
+                    numerator, denominator = map(
+                        int,
+                        stream["time_base"].split("/")
+                    )
 
-                try:
+                    value = (
+                        int(stream["duration_ts"])
+                        * numerator / denominator
+                    )
 
-                    duration = stream.get("duration")
+                    if value > 0:
+                        durations.append(value)
 
-                    if duration:
-                        value = float(duration)
+            except Exception:
+                continue
 
-                        if math.isfinite(value) and value > 0:
-                            durations.append(value)
-                            continue
-
-                    duration_ts = stream.get("duration_ts")
-                    time_base = stream.get("time_base")
-
-                    if duration_ts and time_base:
-
-                        numerator, denominator = map(
-                            int,
-                            time_base.split("/")
-                        )
-
-                        value = (
-                            int(duration_ts)
-                            * numerator
-                            / denominator
-                        )
-
-                        if value > 0 and math.isfinite(value):
-                            durations.append(value)
-
-                except Exception:
-                    continue
-
-            if durations:
-                return max(durations)
+        if durations:
+            return max(durations)
 
     except Exception as e:
+        LOGGER.warning("FFprobe error: %s", e)
 
-        LOGGER.warning("Duration detection error: %s", e)
-
-    # Last fallback: packet timestamps
+    # Fallback: scan packet timestamps
     try:
 
-        result = run_command([
-            "ffprobe",
-            "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "packet=pts_time,duration_time",
-            "-of", "csv=p=0",
-            path
-        ], timeout=300)
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "packet=pts_time",
+                "-of", "csv=p=0",
+                path
+            ],
+            capture_output=True,
+            text=True,
+            timeout=600
+        )
 
-        if result.returncode == 0:
+        timestamps = []
 
-            timestamps = []
+        for line in result.stdout.splitlines():
 
-            for line in result.stdout.splitlines():
+            try:
+                value = float(line.strip())
 
-                try:
+                if math.isfinite(value):
+                    timestamps.append(value)
 
-                    values = line.split(",")
+            except Exception:
+                continue
 
-                    pts = float(values[0])
+        if len(timestamps) >= 2:
 
-                    if math.isfinite(pts):
-                        timestamps.append(pts)
+            duration = max(timestamps) - min(timestamps)
 
-                except Exception:
-                    continue
-
-            if len(timestamps) >= 2:
-
-                duration = max(timestamps) - min(timestamps)
-
-                if duration > 0:
-                    return duration
+            if duration > 0:
+                return duration
 
     except Exception as e:
-
-        LOGGER.warning("Packet duration error: %s", e)
+        LOGGER.warning("Packet scan failed: %s", e)
 
     return 0.0
 
@@ -174,14 +156,19 @@ def is_valid_video(path):
 
     try:
 
-        result = run_command([
-            "ffprobe",
-            "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=codec_type",
-            "-of", "csv=p=0",
-            path
-        ], timeout=60)
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=codec_type",
+                "-of", "csv=p=0",
+                path
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60
+        )
 
         return (
             result.returncode == 0
@@ -192,72 +179,56 @@ def is_valid_video(path):
         return False
 
 
-def get_size(path):
-    return os.path.getsize(path)
-
-
 # ==========================================
 # DOWNLOAD
 # ==========================================
 
 async def download_video(url, output):
 
-    # Try yt-dlp
+    await_status = None
+
     try:
 
         process = await asyncio.create_subprocess_exec(
-
             "yt-dlp",
-
             "--no-playlist",
             "--no-warnings",
-
             "-f", "bestvideo+bestaudio/best",
-
             "--merge-output-format", "mkv",
-
             "-o", output,
-
             url,
-
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
-
         )
 
         stdout, stderr = await process.communicate()
 
-        if process.returncode == 0:
-
-            if (
-                os.path.exists(output)
-                and get_size(output) > 0
-                and is_valid_video(output)
-            ):
-                return output
+        if (
+            process.returncode == 0
+            and os.path.exists(output)
+            and os.path.getsize(output) > 0
+            and is_valid_video(output)
+        ):
+            return output
 
         LOGGER.warning(
             "yt-dlp failed: %s",
-            stderr.decode(errors="ignore")[-2000:]
+            stderr.decode(errors="ignore")[-1500:]
         )
 
     except Exception as e:
-
         LOGGER.warning("yt-dlp error: %s", e)
 
-    # Remove invalid download
-    try:
-        if os.path.exists(output):
-            os.remove(output)
-    except Exception:
-        pass
+    # Remove invalid output
+    if os.path.exists(output):
+        os.remove(output)
 
     # Direct HTTP fallback
     try:
 
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=None)
-        ) as session:
+        timeout = aiohttp.ClientTimeout(total=None)
+
+        async with aiohttp.ClientSession(timeout=timeout) as session:
 
             async with session.get(
                 url,
@@ -270,148 +241,118 @@ async def download_video(url, output):
                     "Content-Type", ""
                 ).lower()
 
-                if (
-                    "text/html" in content_type
-                    or "application/json" in content_type
-                ):
-                    raise ValueError(
-                        f"URL returned {content_type}, not a video."
-                    )
+                if "text/html" in content_type:
+                    raise ValueError("URL returned HTML, not video.")
 
-                with open(output, "wb") as file:
+                if "application/json" in content_type:
+                    raise ValueError("URL returned JSON, not video.")
+
+                with open(output, "wb") as f:
 
                     async for chunk in response.content.iter_chunked(
-                        DOWNLOAD_CHUNK
+                        CHUNK_SIZE
                     ):
-
-                        file.write(chunk)
+                        f.write(chunk)
 
         if is_valid_video(output):
             return output
 
     except Exception as e:
 
-        LOGGER.error("HTTP download failed: %s", e)
+        LOGGER.error("HTTP download error: %s", e)
 
     return None
 
 
 # ==========================================
-# SPLITTER
+# VIDEO SPLITTER
 # ==========================================
 
-def split_video(source, output_dir):
+def split_video(source, directory):
 
     duration = get_duration(source)
 
     if duration <= 0:
-
         raise ValueError(
             "Cannot detect video duration. "
-            "The downloaded file may be incomplete or unsupported."
+            "Downloaded file may be incomplete."
         )
 
-    if get_size(source) <= MAX_PART_SIZE:
+    if os.path.getsize(source) <= MAX_PART_SIZE:
         return [source]
 
     parts = []
-
     counter = 0
 
-    def recursive_split(input_file, start, length, depth=0):
+    def recursive_split(input_file, length, depth=0):
 
         nonlocal counter
 
         if depth > 12:
-            raise ValueError("Maximum splitting depth reached.")
+            raise ValueError("Maximum split depth reached.")
 
-        file_size = get_size(input_file)
+        size = os.path.getsize(input_file)
 
-        if file_size <= MAX_PART_SIZE:
-
+        if size <= MAX_PART_SIZE:
             parts.append(input_file)
             return
 
         if length <= 2:
-
-            raise ValueError(
-                "Cannot split this video into smaller parts."
-            )
+            raise ValueError("Cannot split this file further.")
 
         half = length / 2
 
-        segments = [
-            (start, half),
-            (start + half, length - half)
-        ]
-
-        for segment_start, segment_duration in segments:
+        for start, segment_duration in [
+            (0, half),
+            (half, length - half)
+        ]:
 
             counter += 1
 
             output = os.path.join(
-                output_dir,
-                f"part_{counter:04d}.mkv"
+                directory,
+                f"split_{counter:04d}.mkv"
             )
 
-            command = [
-
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel", "error",
-                "-y",
-
-                "-ss", str(segment_start),
-
-                "-i", input_file,
-
-                "-t", str(segment_duration),
-
-                "-map", "0:v?",
-                "-map", "0:a?",
-
-                "-c", "copy",
-
-                "-avoid_negative_ts", "make_zero",
-
-                output
-
-            ]
-
             subprocess.run(
-                command,
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel", "error",
+                    "-y",
+                    "-ss", str(start),
+                    "-i", input_file,
+                    "-t", str(segment_duration),
+                    "-map", "0:v?",
+                    "-map", "0:a?",
+                    "-c", "copy",
+                    "-avoid_negative_ts", "make_zero",
+                    output
+                ],
                 check=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE
             )
 
             if not os.path.exists(output):
+                raise RuntimeError("FFmpeg failed to create part.")
 
-                raise RuntimeError(
-                    "FFmpeg failed to create a split."
-                )
+            if os.path.getsize(output) == 0:
+                raise RuntimeError("Empty part generated.")
 
-            if get_size(output) == 0:
-
-                raise RuntimeError(
-                    "Generated part is empty."
-                )
-
-            actual_size = get_size(output)
+            actual_size = os.path.getsize(output)
 
             if actual_size > MAX_PART_SIZE:
 
                 part_duration = get_duration(output)
 
                 if part_duration <= 0:
-
                     raise ValueError(
-                        "Cannot determine duration of oversized part."
+                        "Cannot detect generated part duration."
                     )
 
                 recursive_split(
                     output,
-                    0,
                     part_duration,
                     depth + 1
                 )
@@ -419,25 +360,88 @@ def split_video(source, output_dir):
                 os.remove(output)
 
             else:
-
                 parts.append(output)
 
-    recursive_split(
-        source,
-        0,
-        duration
-    )
+    recursive_split(source, duration)
 
-    # Final verification
+    # Verify every part
     for part in parts:
 
-        if get_size(part) > MAX_PART_SIZE:
-
-            raise ValueError(
-                "Generated part exceeds 1.8 GB."
-            )
+        if os.path.getsize(part) > MAX_PART_SIZE:
+            raise ValueError("Part exceeds upload limit.")
 
     return parts
+
+
+# ==========================================
+# NEW TELEGRAM UPLOADER
+# DOES NOT DELETE PROGRESS MESSAGE
+# ==========================================
+
+async def upload_split_part(bot, chat_id, status, file_path, index, total):
+
+    thumb_path = file_path + ".jpg"
+
+    last_update = {
+        "time": 0,
+        "msg": ""
+    }
+
+    try:
+
+        # Generate thumbnail
+        duration = generate_thumbnail(
+            file_path,
+            thumb_path
+        )
+
+        if not os.path.exists(thumb_path):
+            raise RuntimeError("Thumbnail generation failed.")
+
+        duration = int(duration or get_duration(file_path))
+
+        file_size = os.path.getsize(file_path)
+
+        if file_size > MAX_PART_SIZE:
+            raise ValueError("File exceeds 1.8 GB upload limit.")
+
+        caption = (
+            f"🎬 **Video Part {index}/{total}**\n\n"
+            f"📦 Size: {file_size / (1024**2):.2f} MB\n"
+            f"⏱ Duration: {duration} seconds\n\n"
+            f"📁 {os.path.basename(file_path)}"
+        )
+
+        upload_start = time.time()
+
+        with open(file_path, "rb") as video, open(thumb_path, "rb") as thumb:
+
+            await bot.send_video(
+                chat_id=chat_id,
+                video=video,
+                duration=duration,
+                thumb=thumb,
+                caption=caption,
+                supports_streaming=True,
+                progress=progress_callback,
+                progress_args=(
+                    status,
+                    f"📤 Uploading Part {index}/{total}",
+                    upload_start,
+                    last_update
+                )
+            )
+
+        # Delete ONLY after successful upload
+        os.remove(file_path)
+
+        return True
+
+    finally:
+
+        # Thumbnail cleanup
+        if os.path.exists(thumb_path):
+            os.remove(thumb_path)
 
 
 # ==========================================
@@ -451,17 +455,13 @@ async def splitup_command(bot, message):
 
         return await message.reply_text(
             "❌ **Usage:**\n\n"
-            "`/splitup https://example.com/video.mp4`\n\n"
-            "Automatically splits videos into 1.8 GB parts."
+            "`/splitup VIDEO_URL`\n\n"
+            "Automatically splits and uploads all parts."
         )
 
-    user_id = (
-        message.from_user.id
-        if message.from_user
-        else 0
-    )
-
     url = message.command[1]
+
+    user_id = message.from_user.id if message.from_user else 0
 
     job_id = uuid.uuid4().hex[:10]
 
@@ -479,9 +479,12 @@ async def splitup_command(bot, message):
         "original.mkv"
     )
 
-    msg = await message.reply_text(
-        "⏳ **Downloading video...**"
+    status = await message.reply_text(
+        "⏳ **Preparing download...**"
     )
+
+    uploaded = 0
+    failed = 0
 
     try:
 
@@ -489,37 +492,30 @@ async def splitup_command(bot, message):
         # DOWNLOAD
         # ==================================
 
+        await status.edit_text(
+            "⬇️ **Downloading video...**"
+        )
+
         downloaded = await download_video(
             url,
             input_path
         )
 
         if not downloaded:
+            raise RuntimeError("Video download failed.")
 
-            raise ValueError(
-                "Download failed or URL did not return a valid video."
-            )
-
-        original_size = get_size(input_path)
+        original_size = os.path.getsize(input_path)
 
         duration = get_duration(input_path)
 
         if duration <= 0:
+            raise RuntimeError("Cannot detect video duration.")
 
-            raise ValueError(
-                "Video downloaded but duration could not be detected."
-            )
-
-        await msg.edit_text(
-
+        await status.edit_text(
             "✅ **Download completed!**\n\n"
-
             f"📦 Size: `{original_size / (1024**3):.2f} GB`\n"
-
             f"⏱ Duration: `{duration / 60:.2f} minutes`\n\n"
-
             "✂️ Splitting video..."
-
         )
 
         # ==================================
@@ -533,85 +529,100 @@ async def splitup_command(bot, message):
         )
 
         if not parts:
-
-            raise ValueError(
-                "No parts were generated."
-            )
+            raise RuntimeError("No parts generated.")
 
         total = len(parts)
 
         total_size = sum(
-            get_size(part)
+            os.path.getsize(part)
             for part in parts
         )
 
-        await msg.edit_text(
-
+        await status.edit_text(
             "✅ **Splitting completed!**\n\n"
-
-            f"🎞 Parts: `{total}`\n"
-
-            f"📦 Total: `{total_size / (1024**3):.2f} GB`\n\n"
-
-            "🚀 Starting uploads..."
-
+            f"🎞 Total Parts: `{total}`\n"
+            f"📦 Total Size: `{total_size / (1024**3):.2f} GB`\n\n"
+            "🚀 Starting Telegram uploads..."
         )
 
         # ==================================
-        # UPLOAD
+        # UPLOAD ALL PARTS
         # ==================================
 
         for index, part in enumerate(parts, 1):
 
-            part_size = get_size(part)
+            part_size = os.path.getsize(part)
 
-            if part_size > MAX_PART_SIZE:
+            await status.edit_text(
+                "🚀 **Uploading Video Parts**\n\n"
+                f"📤 Current Part: `{index}/{total}`\n"
+                f"📦 Part Size: `{part_size / (1024**2):.2f} MB`\n"
+                f"✅ Uploaded: `{uploaded}`\n"
+                f"❌ Failed: `{failed}`"
+            )
 
-                raise ValueError(
-                    f"Part {index} exceeds upload limit."
+            try:
+
+                success = await upload_split_part(
+                    bot,
+                    message.chat.id,
+                    status,
+                    part,
+                    index,
+                    total
                 )
 
-            await msg.edit_text(
+                if success:
+                    uploaded += 1
 
-                "🚀 **Uploading video parts**\n\n"
+            except Exception as e:
 
-                f"📤 Part: `{index}/{total}`\n"
+                failed += 1
 
-                f"📦 Size: `{part_size / (1024**2):.2f} MB`\n"
+                LOGGER.exception(
+                    "Upload failed for part %s",
+                    index
+                )
 
-                f"📊 Progress: `{index}/{total}`"
+                await status.edit_text(
+                    "⚠️ **Part Upload Failed**\n\n"
+                    f"Part: `{index}/{total}`\n"
+                    f"Error: `{str(e)[:1500]}`\n\n"
+                    f"✅ Uploaded: `{uploaded}`\n"
+                    f"❌ Failed: `{failed}`\n\n"
+                    "⏭ Continuing with next part..."
+                )
 
-            )
+                await asyncio.sleep(2)
 
-            await upload_and_start_new_file(
-                bot,
-                msg,
-                part,
-                0
-            )
+        # ==================================
+        # FINAL REPORT
+        # ==================================
 
-        await msg.edit_text(
-
-            "✅ **All parts uploaded successfully!**\n\n"
-
+        await status.edit_text(
+            "🏁 **SPLITUP FINISHED**\n\n"
             f"🎞 Total Parts: `{total}`\n"
-
-            f"📦 Total Size: `{total_size / (1024**3):.2f} GB`"
-
+            f"✅ Uploaded: `{uploaded}`\n"
+            f"❌ Failed: `{failed}`\n"
+            f"📦 Original Size: `{original_size / (1024**3):.2f} GB`\n\n"
+            + (
+                "✅ All parts uploaded successfully!"
+                if failed == 0
+                else "⚠️ Some parts could not be uploaded."
+            )
         )
 
     except Exception as e:
 
-        LOGGER.exception("Splitup error")
+        LOGGER.exception("Splitup processing failed")
 
         try:
 
-            await msg.edit_text(
-
-                "❌ **Splitup Failed**\n\n"
-
-                f"`{str(e)[:2500]}`"
-
+            await status.edit_text(
+                "❌ **SPLITUP ERROR**\n\n"
+                f"`{str(e)[:2500]}`\n\n"
+                f"✅ Uploaded: `{uploaded}`\n"
+                f"❌ Failed: `{failed}`"
             )
 
         except Exception:
@@ -619,7 +630,8 @@ async def splitup_command(bot, message):
 
     finally:
 
+        # Remove remaining temporary files
         shutil.rmtree(
             job_dir,
             ignore_errors=True
-            )
+                )

@@ -333,7 +333,7 @@ async def encode_video(message, input_file, output_file, target_resolution):
 # THUMBNAIL
 # =========================================================
 
-def create_video_thumbnail(output_file):
+async def create_video_thumbnail(output_file):
     custom = getThumb()
 
     if custom and os.path.exists(custom):
@@ -345,7 +345,7 @@ def create_video_thumbnail(output_file):
         f"thumb_{int(time.time() * 1000)}.jpg"
     )
 
-    generate_thumbnail(output_file, thumb)
+    await generate_thumbnail(output_file, thumb)
 
     if os.path.exists(thumb) and os.path.getsize(thumb) < 200 * 1024:
         return thumb, True
@@ -359,8 +359,59 @@ def create_video_thumbnail(output_file):
 # =========================================================
 # UPLOAD VIDEO
 # =========================================================
-
 async def upload_video(
+    client,
+    original_msg,
+    status_msg,
+    output_file,
+    duration,
+    caption
+):
+    thumb_file = None
+    generated_thumb = False
+
+    try:
+        if not os.path.isfile(output_file):
+            raise Exception("Output video file not found.")
+
+        if os.path.getsize(output_file) == 0:
+            raise Exception("Output video is empty.")
+
+        await status_msg.edit_text("🖼 **Generating thumbnail...**")
+
+        thumb_file, generated_thumb = await asyncio.to_thread(
+            create_video_thumbnail, output_file
+        )
+
+        await status_msg.edit_text("📤 **Uploading video...**")
+
+        kwargs = {
+            "chat_id": original_msg.chat.id,
+            "video": output_file,
+            "duration": int(duration or 0),
+            "caption": caption,
+            "supports_streaming": True
+        }
+
+        if thumb_file and os.path.isfile(thumb_file):
+            kwargs["thumb"] = thumb_file
+
+        sent = await client.send_video(**kwargs)
+
+        if not sent:
+            raise Exception("Telegram upload returned no message.")
+
+        return sent
+
+    finally:
+        if generated_thumb and thumb_file and os.path.exists(thumb_file):
+            try:
+                os.remove(thumb_file)
+            except Exception:
+                pass
+
+
+async def upload_videooo(
     client, original_msg, status_msg,
     output_file, duration, caption
 ):

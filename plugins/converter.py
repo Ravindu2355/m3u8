@@ -3,9 +3,15 @@ import re
 import time
 import asyncio
 import subprocess
+import traceback
 
 from pyrogram import Client, filters
-from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from pyrogram.types import (
+    Message,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    CallbackQuery
+)
 
 from Func.simples import (
     generate_thumbnail,
@@ -72,6 +78,7 @@ def is_subtitle_file(message):
     document = getattr(message, "document", None)
     if not document:
         return False
+
     filename = getattr(document, "file_name", "") or ""
     return filename.lower().rsplit(".", 1)[-1] in ["srt", "ass"]
 
@@ -92,10 +99,12 @@ def is_video_message(message):
 
 def get_original_filename(message):
     document = getattr(message, "document", None)
+
     if document and getattr(document, "file_name", None):
         return document.file_name
 
     video = getattr(message, "video", None)
+
     if video and getattr(video, "file_name", None):
         return video.file_name
 
@@ -155,10 +164,17 @@ def get_video_dimensions(filepath):
 
 def get_resolution_buttons(width, height):
     current = min(width, height)
-    resolutions = [r for r in [1080, 720, 480, 360, 240] if r < current]
+
+    resolutions = [
+        r for r in [1080, 720, 480, 360, 240]
+        if r < current
+    ]
 
     buttons = [
-        [InlineKeyboardButton(f"🎬 {r}p", callback_data=f"resizeTo_{r}")]
+        [InlineKeyboardButton(
+            f"🎬 {r}p",
+            callback_data=f"resizeTo_{r}"
+        )]
         for r in resolutions
     ]
 
@@ -170,25 +186,36 @@ def get_resolution_buttons(width, height):
 
 
 # =========================================================
-# PROGRESS
+# PROGRESS CALLBACK
 # =========================================================
 
 async def progress_callback(
-    current, total, message, title, start_time, last_update
+    current,
+    total,
+    message,
+    title,
+    start_time,
+    last_update
 ):
     if not total:
         return
 
     now = time.time()
     elapsed = max(now - start_time, 0.1)
+
     speed = current / elapsed / 1024
     percentage = current / total * 100
-    eta = (total - current) / (speed * 1024) if speed > 0 else 0
+
+    eta = (
+        (total - current) / (speed * 1024)
+        if speed > 0 else 0
+    )
 
     progress_msg = (
         f"**{title}**\n\n"
         f"**Progress:** {percentage:.2f}%\n"
-        f"**Done:** {human_readable_size(current)} / {human_readable_size(total)}\n"
+        f"**Done:** {human_readable_size(current)} / "
+        f"{human_readable_size(total)}\n"
         f"**Speed:** {speed:.2f} KB/s\n"
         f"**ETA:** {int(eta)}s"
     )
@@ -201,18 +228,15 @@ async def progress_callback(
             pass
 
 
-def safe_progress_callback(callback, *args):
-    def wrapper(current, total):
-        asyncio.create_task(callback(current, total, *args))
-    return wrapper
-
-
 # =========================================================
 # DOWNLOAD
 # =========================================================
 
 async def download_video(original_msg, status_msg):
-    filename = safe_filename(await get_tg_filename(original_msg))
+    filename = safe_filename(
+        await get_tg_filename(original_msg)
+    )
+
     input_file = os.path.join(
         DOWNLOAD_DIR,
         f"{int(time.time() * 1000)}_{filename}"
@@ -220,7 +244,9 @@ async def download_video(original_msg, status_msg):
 
     await status_msg.edit_text("📥 **Downloading video...**")
 
-    downloaded = await original_msg.download(file_name=input_file)
+    downloaded = await original_msg.download(
+        file_name=input_file
+    )
 
     if not downloaded or not os.path.exists(downloaded):
         raise Exception("Video download failed.")
@@ -232,14 +258,26 @@ async def download_video(original_msg, status_msg):
 # FFMPEG ENCODER
 # =========================================================
 
-async def encode_video(message, input_file, output_file, target_resolution):
-    width, height = await asyncio.to_thread(get_video_dimensions, input_file)
+async def encode_video(
+    message,
+    input_file,
+    output_file,
+    target_resolution
+):
+    width, height = await asyncio.to_thread(
+        get_video_dimensions,
+        input_file
+    )
+
     current = min(width, height)
 
     if target_resolution >= current:
-        raise Exception("Selected resolution must be smaller than original.")
+        raise Exception(
+            "Selected resolution must be smaller than original."
+        )
 
     scale = target_resolution / current
+
     new_width = max(2, int(width * scale) // 2 * 2)
     new_height = max(2, int(height * scale) // 2 * 2)
 
@@ -248,14 +286,21 @@ async def encode_video(message, input_file, output_file, target_resolution):
     command = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-i", input_file,
-        "-map", "0:v:0", "-map", "0:a?",
+        "-map", "0:v:0",
+        "-map", "0:a?",
         "-vf", f"scale={new_width}:{new_height}:flags=fast_bilinear",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "27",
-        "-pix_fmt", "yuv420p", "-threads", "2",
-        "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "27",
+        "-pix_fmt", "yuv420p",
+        "-threads", "2",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-ac", "2",
         "-max_muxing_queue_size", "1024",
         "-movflags", "+faststart",
-        "-progress", "pipe:1", "-nostats",
+        "-progress", "pipe:1",
+        "-nostats",
         output_file
     ]
 
@@ -281,6 +326,7 @@ async def encode_video(message, input_file, output_file, target_resolution):
     try:
         while True:
             line = await process.stdout.readline()
+
             if not line:
                 break
 
@@ -288,8 +334,14 @@ async def encode_video(message, input_file, output_file, target_resolution):
 
             if line.startswith("out_time_ms=") and duration > 0:
                 try:
-                    current_time = int(line.split("=")[1]) / 1000000
-                    percentage = min(100, current_time / duration * 100)
+                    current_time = int(
+                        line.split("=")[1]
+                    ) / 1000000
+
+                    percentage = min(
+                        100,
+                        current_time / duration * 100
+                    )
 
                     if time.time() - last_update >= 10:
                         elapsed = int(time.time() - start_time)
@@ -306,6 +358,7 @@ async def encode_video(message, input_file, output_file, target_resolution):
                             pass
 
                         last_update = time.time()
+
                 except Exception:
                     pass
 
@@ -313,12 +366,19 @@ async def encode_video(message, input_file, output_file, target_resolution):
 
         if process.returncode != 0:
             error = await process.stderr.read()
+
             raise Exception(
-                f"FFmpeg failed: {error.decode(errors='ignore')[-1500:]}"
+                f"FFmpeg failed: "
+                f"{error.decode(errors='ignore')[-1500:]}"
             )
 
-        if not os.path.exists(output_file) or os.path.getsize(output_file) == 0:
-            raise Exception("Output video was not created or is empty.")
+        if (
+            not os.path.exists(output_file)
+            or os.path.getsize(output_file) == 0
+        ):
+            raise Exception(
+                "Output video was not created or is empty."
+            )
 
     except Exception:
         if process.returncode is None:
@@ -331,12 +391,13 @@ async def encode_video(message, input_file, output_file, target_resolution):
 
 # =========================================================
 # THUMBNAIL
+# IMPORTANT: This MUST be a normal def, not async def.
 # =========================================================
 
-async def create_video_thumbnail(output_file):
+def create_video_thumbnail(output_file):
     custom = getThumb()
 
-    if custom and os.path.exists(custom):
+    if custom and os.path.isfile(custom):
         if os.path.getsize(custom) < 200 * 1024:
             return custom, False
 
@@ -345,9 +406,13 @@ async def create_video_thumbnail(output_file):
         f"thumb_{int(time.time() * 1000)}.jpg"
     )
 
-    await generate_thumbnail(output_file, thumb)
+    generate_thumbnail(output_file, thumb)
 
-    if os.path.exists(thumb) and os.path.getsize(thumb) < 200 * 1024:
+    if (
+        os.path.isfile(thumb)
+        and os.path.getsize(thumb) > 0
+        and os.path.getsize(thumb) < 200 * 1024
+    ):
         return thumb, True
 
     if os.path.exists(thumb):
@@ -358,7 +423,9 @@ async def create_video_thumbnail(output_file):
 
 # =========================================================
 # UPLOAD VIDEO
+# Uses the previously working Pyrogram file-object method.
 # =========================================================
+
 async def upload_video(
     client,
     original_msg,
@@ -377,92 +444,62 @@ async def upload_video(
         if os.path.getsize(output_file) == 0:
             raise Exception("Output video is empty.")
 
-        await status_msg.edit_text("🖼 **Generating thumbnail...**")
-
-        thumb_file, generated_thumb = await asyncio.to_thread(
-            create_video_thumbnail, output_file
+        await status_msg.edit_text(
+            "🖼 **Generating thumbnail...**"
         )
 
-        await status_msg.edit_text("📤 **Uploading video...**")
-
-        kwargs = {
-            "chat_id": original_msg.chat.id,
-            "video": output_file,
-            "duration": int(duration or 0),
-            "caption": caption,
-            "supports_streaming": True
-        }
-
-        if thumb_file and os.path.isfile(thumb_file):
-            kwargs["thumb"] = thumb_file
-
-        sent = await client.send_video(**kwargs)
-
-        if not sent:
-            raise Exception("Telegram upload returned no message.")
-
-        return sent
-
-    finally:
-        if generated_thumb and thumb_file and os.path.exists(thumb_file):
-            try:
-                os.remove(thumb_file)
-            except Exception:
-                pass
-
-
-async def upload_videooo(
-    client, original_msg, status_msg,
-    output_file, duration, caption
-):
-    thumb_file = None
-    generated_thumb = False
-
-    try:
-        await status_msg.edit_text("🖼 **Generating thumbnail...**")
-
         thumb_file, generated_thumb = await asyncio.to_thread(
-            create_video_thumbnail, output_file
+            create_video_thumbnail,
+            output_file
         )
 
-        await status_msg.edit_text("📤 **Uploading video...**")
+        if not thumb_file or not os.path.isfile(thumb_file):
+            raise Exception("Thumbnail generation failed.")
+
+        await status_msg.edit_text(
+            "📤 **Uploading video...**"
+        )
 
         upload_start = time.time()
-        last_update = {"time": 0}
 
-        progress = safe_progress_callback(
-            progress_callback,
-            status_msg,
-            "Uploading...",
-            upload_start,
-            last_update
-        )
-
-        # IMPORTANT:
-        # Pass file paths, not open file objects.
-        # This avoids file-stream handling issues in Pyrogram.
-
-        kwargs = {
-            "chat_id": original_msg.chat.id,
-            "video": output_file,
-            "duration": int(duration or 0),
-            "caption": caption,
-            "supports_streaming": True,
-            "progress": progress
+        last_update = {
+            "time": 0,
+            "msg": ""
         }
 
-        if thumb_file and os.path.exists(thumb_file):
-            kwargs["thumb"] = thumb_file
+        with open(output_file, "rb") as video, open(
+            thumb_file, "rb"
+        ) as thumb:
 
-        sent = await client.send_video(**kwargs)
+            sent = await client.send_video(
+                chat_id=original_msg.chat.id,
+                video=video,
+                duration=int(duration or 0),
+                thumb=thumb,
+                caption=caption,
+                supports_streaming=True,
+                progress=progress_callback,
+                progress_args=(
+                    status_msg,
+                    "Uploading...",
+                    upload_start,
+                    last_update
+                )
+            )
 
         if not sent:
-            raise Exception("Telegram upload was stopped or did not complete.")
+            raise Exception(
+                "Telegram upload was stopped or did not complete."
+            )
 
         return sent
 
     finally:
-        if generated_thumb and thumb_file and os.path.exists(thumb_file):
+        if (
+            generated_thumb
+            and thumb_file
+            and os.path.exists(thumb_file)
+        ):
             try:
                 os.remove(thumb_file)
             except Exception:
@@ -477,6 +514,7 @@ async def upload_videooo(
 async def handle_forwarded_file(client, message: Message):
 
     if message.document and is_subtitle_file(message):
+
         if not message.reply_to_message:
             return await message.reply_text(
                 "Please send a **video first**, then reply with the subtitle file."
@@ -494,12 +532,30 @@ async def handle_forwarded_file(client, message: Message):
             "**Move_text:** Soft subtitles. Some devices may not support them.",
             reply_to_message_id=message.id,
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🔥 Burn-in (Hardcoded/Slow)", callback_data="burn")],
-                [InlineKeyboardButton("🔥 Burn-in H264-crf23", callback_data="l264crf23")],
-                [InlineKeyboardButton("🔥 Burn-in H264-crf28", callback_data="l264crf28")],
-                [InlineKeyboardButton("📝 Move Text (Softcoded/Fast)", callback_data="mov_text")],
-                [InlineKeyboardButton("📃 MKV Mux (Softcoded/Fast)", callback_data="mkv_mux")],
-                [InlineKeyboardButton("❌ Cancel", callback_data="cancel")]
+                [InlineKeyboardButton(
+                    "🔥 Burn-in (Hardcoded/Slow)",
+                    callback_data="burn"
+                )],
+                [InlineKeyboardButton(
+                    "🔥 Burn-in H264-crf23",
+                    callback_data="l264crf23"
+                )],
+                [InlineKeyboardButton(
+                    "🔥 Burn-in H264-crf28",
+                    callback_data="l264crf28"
+                )],
+                [InlineKeyboardButton(
+                    "📝 Move Text (Softcoded/Fast)",
+                    callback_data="mov_text"
+                )],
+                [InlineKeyboardButton(
+                    "📃 MKV Mux (Softcoded/Fast)",
+                    callback_data="mkv_mux"
+                )],
+                [InlineKeyboardButton(
+                    "❌ Cancel",
+                    callback_data="cancel"
+                )]
             ])
         )
         return
@@ -517,15 +573,34 @@ async def handle_forwarded_file(client, message: Message):
 
     await client.send_message(
         chat_id=message.chat.id,
-        text="🎥 **What would you like to do with this video?**" + resolution_text,
+        text=(
+            "🎥 **What would you like to do with this video?**"
+            + resolution_text
+        ),
         reply_to_message_id=message.id,
         reply_markup=InlineKeyboardMarkup([
             [
-                InlineKeyboardButton("🎥 MP4", callback_data="convertTo_mp4"),
-                InlineKeyboardButton("🎥 MKV", callback_data="convertTo_mkv")
+                InlineKeyboardButton(
+                    "🎥 MP4",
+                    callback_data="convertTo_mp4"
+                ),
+                InlineKeyboardButton(
+                    "🎥 MKV",
+                    callback_data="convertTo_mkv"
+                )
             ],
-            [InlineKeyboardButton("🎬 Resize / Encode Video", callback_data="open_resize")],
-            [InlineKeyboardButton("❌ Cancel", callback_data="cancel")]
+            [
+                InlineKeyboardButton(
+                    "🎬 Resize / Encode Video",
+                    callback_data="open_resize"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "❌ Cancel",
+                    callback_data="cancel"
+                )
+            ]
         ])
     )
 
@@ -536,16 +611,21 @@ async def handle_forwarded_file(client, message: Message):
 
 @Client.on_callback_query(filters.regex(r"^open_resize$"))
 async def open_resize_menu(client, query: CallbackQuery):
+
     original_msg = query.message.reply_to_message
 
     if not original_msg:
-        return await query.answer("Original video not found.", show_alert=True)
+        return await query.answer(
+            "Original video not found.",
+            show_alert=True
+        )
 
     await query.answer("Checking video resolution...")
 
     width, height = get_message_dimensions(original_msg)
 
     if width and height:
+
         if min(width, height) <= 240:
             return await query.message.edit_text(
                 "⚠️ **This video is already 240p or smaller.**"
@@ -565,8 +645,15 @@ async def open_resize_menu(client, query: CallbackQuery):
             "📥 **Downloading document to detect resolution...**"
         )
 
-        input_file = await download_video(original_msg, query.message)
-        width, height = await asyncio.to_thread(get_video_dimensions, input_file)
+        input_file = await download_video(
+            original_msg,
+            query.message
+        )
+
+        width, height = await asyncio.to_thread(
+            get_video_dimensions,
+            input_file
+        )
 
         if min(width, height) <= 240:
             return await query.message.edit_text(
@@ -582,10 +669,13 @@ async def open_resize_menu(client, query: CallbackQuery):
         )
 
     except Exception as e:
-        print(f"DOCUMENT RESOLUTION ERROR: {e}")
+        print(f"DOCUMENT RESOLUTION ERROR: {repr(e)}")
+        traceback.print_exc()
+
         try:
             await query.message.edit_text(
-                f"❌ **Unable to detect video resolution.**\n\n`{str(e)[:2000]}`"
+                f"❌ **Unable to detect video resolution.**\n\n"
+                f"`{str(e)[:2000]}`"
             )
         except Exception:
             pass
@@ -604,10 +694,13 @@ async def open_resize_menu(client, query: CallbackQuery):
 
 @Client.on_callback_query(filters.regex(r"^cancel$"))
 async def cancel_operation(client, query: CallbackQuery):
+
     await query.answer("Cancelled.")
 
     try:
-        await query.message.edit_text("🔰 Operation cancelled.")
+        await query.message.edit_text(
+            "🔰 Operation cancelled."
+        )
     except Exception:
         pass
 
@@ -616,25 +709,39 @@ async def cancel_operation(client, query: CallbackQuery):
 # RESOLUTION ENCODING
 # =========================================================
 
-@Client.on_callback_query(filters.regex(r"^resizeTo_(1080|720|480|360|240)$"))
+@Client.on_callback_query(
+    filters.regex(r"^resizeTo_(1080|720|480|360|240)$")
+)
 async def handle_resize_callback(client, query: CallbackQuery):
+
     original_msg = query.message.reply_to_message
 
     if not original_msg:
-        return await query.answer("Original video not found.", show_alert=True)
+        return await query.answer(
+            "Original video not found.",
+            show_alert=True
+        )
 
     user_id = query.from_user.id
 
     if user_id in ACTIVE_JOBS:
-        return await query.answer("You already have an active job.", show_alert=True)
+        return await query.answer(
+            "You already have an active job.",
+            show_alert=True
+        )
 
     target = int(query.data.split("_")[1])
+
     width, height = get_message_dimensions(original_msg)
 
     if width and height and target >= min(width, height):
-        return await query.answer("Please select a lower resolution.", show_alert=True)
+        return await query.answer(
+            "Please select a lower resolution.",
+            show_alert=True
+        )
 
     await query.answer("Encoding job started!")
+
     ACTIVE_JOBS.add(user_id)
 
     input_file = None
@@ -642,12 +749,22 @@ async def handle_resize_callback(client, query: CallbackQuery):
 
     try:
         async with ENCODE_SEMAPHORE:
+
             status_msg = query.message
 
-            await status_msg.edit_text("📥 **Preparing video...**")
-            input_file = await download_video(original_msg, status_msg)
+            await status_msg.edit_text(
+                "📥 **Preparing video...**"
+            )
 
-            original_name = safe_filename(get_original_filename(original_msg))
+            input_file = await download_video(
+                original_msg,
+                status_msg
+            )
+
+            original_name = safe_filename(
+                get_original_filename(original_msg)
+            )
+
             name = os.path.splitext(original_name)[0]
 
             output_file = os.path.join(
@@ -656,7 +773,10 @@ async def handle_resize_callback(client, query: CallbackQuery):
             )
 
             duration = await encode_video(
-                status_msg, input_file, output_file, target
+                status_msg,
+                input_file,
+                output_file,
+                target
             )
 
             await upload_video(
@@ -677,9 +797,12 @@ async def handle_resize_callback(client, query: CallbackQuery):
 
     except Exception as e:
         print(f"RESOLUTION ENCODING ERROR: {repr(e)}")
+        traceback.print_exc()
+
         try:
             await query.message.edit_text(
-                f"❌ **Encoding / Upload Error**\n\n`{str(e)[:3000]}`"
+                f"❌ **Encoding / Upload Error**\n\n"
+                f"`{str(e)[:3000]}`"
             )
         except Exception:
             pass
@@ -699,21 +822,31 @@ async def handle_resize_callback(client, query: CallbackQuery):
 # MP4 / MKV CONVERSION
 # =========================================================
 
-@Client.on_callback_query(filters.regex(r"^convertTo_(mp4|mkv)$"))
+@Client.on_callback_query(
+    filters.regex(r"^convertTo_(mp4|mkv)$")
+)
 async def handle_button_click_convert(client, query: CallbackQuery):
+
     original_msg = query.message.reply_to_message
 
     if not original_msg:
-        return await query.answer("Original video not found.", show_alert=True)
+        return await query.answer(
+            "Original video not found.",
+            show_alert=True
+        )
 
     user_id = query.from_user.id
 
     if user_id in ACTIVE_JOBS:
-        return await query.answer("You already have an active job.", show_alert=True)
+        return await query.answer(
+            "You already have an active job.",
+            show_alert=True
+        )
 
     converting_type = query.data.split("_")[1]
 
     await query.answer("Conversion started!")
+
     ACTIVE_JOBS.add(user_id)
 
     input_file = None
@@ -721,11 +854,17 @@ async def handle_button_click_convert(client, query: CallbackQuery):
 
     try:
         async with ENCODE_SEMAPHORE:
+
             status_msg = query.message
 
-            input_file = await download_video(original_msg, status_msg)
+            input_file = await download_video(
+                original_msg,
+                status_msg
+            )
 
-            tg_filename = safe_filename(get_original_filename(original_msg))
+            tg_filename = safe_filename(
+                get_original_filename(original_msg)
+            )
 
             output_name = (
                 changeFileExt(tg_filename, converting_type)
@@ -743,11 +882,15 @@ async def handle_button_click_convert(client, query: CallbackQuery):
             )
 
             duration = await download_and_convert_video(
-                status_msg, input_file, output_file
+                status_msg,
+                input_file,
+                output_file
             )
 
             if not os.path.exists(output_file):
-                raise Exception("Converted output file not found.")
+                raise Exception(
+                    "Converted output file not found."
+                )
 
             if not duration:
                 duration = get_media_duration(output_file)
@@ -758,16 +901,22 @@ async def handle_button_click_convert(client, query: CallbackQuery):
                 status_msg,
                 output_file,
                 duration,
-                f"✅ **Here is your converted video!**\n\n📁 {output_name}"
+                (
+                    f"✅ **Here is your converted video!**\n\n"
+                    f"📁 {output_name}"
+                )
             )
 
             await status_msg.delete()
 
     except Exception as e:
         print(f"CONVERSION ERROR: {repr(e)}")
+        traceback.print_exc()
+
         try:
             await query.message.edit_text(
-                f"❌ **Conversion / Upload Error:**\n\n`{str(e)[:3000]}`"
+                f"❌ **Conversion / Upload Error:**\n\n"
+                f"`{str(e)[:3000]}`"
             )
         except Exception:
             pass
